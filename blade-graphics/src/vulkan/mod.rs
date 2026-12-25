@@ -47,6 +47,17 @@ struct Workarounds {
     extra_descriptor_pool_create_flags: vk::DescriptorPoolCreateFlags,
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(super) type PfnVkExportScanoutTokenRenku = unsafe extern "system" fn(
+    vk::Device,
+    vk::DeviceMemory,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut u32,
+) -> vk::Result;
+
 #[derive(Clone)]
 struct Device {
     core: ash::Device,
@@ -63,6 +74,10 @@ struct Device {
     external_memory: Option<ash::khr::external_memory_win32::Device>,
     #[cfg(not(target_os = "windows"))]
     external_memory: Option<ash::khr::external_memory_fd::Device>,
+    #[cfg(not(target_os = "windows"))]
+    external_memory_dma_buf: bool,
+    #[cfg(not(target_os = "windows"))]
+    renku_export_scanout_token: Option<PfnVkExportScanoutTokenRenku>,
     command_scope: Option<CommandScopeDevice>,
     timing: Option<TimingDevice>,
     workarounds: Workarounds,

@@ -272,6 +272,211 @@ impl super::Context {
     ) -> Option<crate::ExternalMemorySource> {
         buffer.external
     }
+
+    /// Returns `true` when the active Vulkan ICD exposes RenkuOS Reverse Venus
+    /// zero-copy scanout export (`vkExportScanoutTokenRENKU`).
+    #[cfg(not(target_os = "windows"))]
+    pub fn supports_renku_scanout_export(&self) -> bool {
+        self.device.renku_export_scanout_token.is_some()
+    }
+
+    /// Allocates a device-local VRAM buffer backed by shareable external memory
+    /// and exports a RenkuOS Mode-B scanout token (`vkExportScanoutTokenRENKU`)
+    /// for zero-copy `AS_SET_3D_OVERLAY` hardware presentation.
+    ///
+    /// Returns `None` without panicking if unsupported or if allocation/export fails.
+    /// The returned [`super::Buffer`] is owned by the caller and freed normally via
+    /// [`crate::ResourceDevice::destroy_buffer`].
+    #[cfg(not(target_os = "windows"))]
+    pub fn create_renku_scanout_buffer(
+        &self,
+        name: &str,
+        width: u32,
+        height: u32,
+        stride: u32,
+        drm_format: u32,
+    ) -> Option<(super::Buffer, u32)> {
+        let export_fn = self.device.renku_export_scanout_token?;
+        let byte_size = validate_renku_scanout_params(width, height, stride)?;
+
+        let handle_types = if self.device.external_memory_dma_buf {
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+        } else {
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+        };
+
+        let mut external_buf = vk::ExternalMemoryBufferCreateInfo {
+            handle_types,
+            ..Default::default()
+        };
+        let vk_info = vk::BufferCreateInfo {
+            size: byte_size,
+            usage: vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            ..Default::default()
+        }
+        .push_next(&mut external_buf);
+
+        let raw = unsafe { self.device.core.create_buffer(&vk_info, None).ok()? };
+        let mut requirements = unsafe { self.device.core.get_buffer_memory_requirements(raw) };
+        requirements.alignment = requirements.alignment.max(self.min_buffer_alignment);
+
+        let memory_properties = unsafe {
+            self.instance
+                .core
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let mut manager = self.memory.lock().unwrap();
+        let valid_types = requirements.memory_type_bits & manager.valid_ash_memory_types;
+        let memory_type_index = select_scanout_memory_type(valid_types, &memory_properties);
+        let Some(memory_type_index) = memory_type_index else {
+            drop(manager);
+            unsafe { self.device.core.destroy_buffer(raw, None) };
+            return None;
+        };
+        let memory_type = memory_properties.memory_types[memory_type_index as usize];
+
+        let mut export_alloc = vk::ExportMemoryAllocateInfo {
+            handle_types,
+            ..Default::default()
+        };
+        let alloc_info = vk::MemoryAllocateInfo {
+            allocation_size: requirements.size,
+            memory_type_index,
+            ..Default::default()
+        }
+        .push_next(&mut export_alloc);
+
+        let memory = match unsafe { self.device.core.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(_) => {
+                drop(manager);
+                unsafe { self.device.core.destroy_buffer(raw, None) };
+                return None;
+            }
+        };
+
+        if unsafe { self.device.core.bind_buffer_memory(raw, memory, 0) }.is_err() {
+            drop(manager);
+            unsafe {
+                self.device.core.free_memory(memory, None);
+                self.device.core.destroy_buffer(raw, None);
+            }
+            return None;
+        }
+
+        let mut token: u32 = 0;
+        let res = unsafe {
+            export_fn(
+                self.device.core.handle(),
+                memory,
+                width,
+                height,
+                stride,
+                drm_format,
+                &mut token,
+            )
+        };
+        if res != vk::Result::SUCCESS || token == 0 {
+            drop(manager);
+            unsafe {
+                self.device.core.free_memory(memory, None);
+                self.device.core.destroy_buffer(raw, None);
+            }
+            return None;
+        }
+
+        let block = unsafe {
+            manager.allocator.import_memory(
+                memory,
+                memory_type_index,
+                gpu_alloc_ash::memory_properties_from_ash(memory_type.property_flags),
+                0,
+                requirements.size,
+            )
+        };
+        let memory_handle = manager.slab.insert(block);
+        drop(manager);
+
+        if !name.is_empty() {
+            self.set_object_name(raw, name);
+        }
+
+        Some((
+            super::Buffer {
+                raw,
+                memory_handle,
+                mapped_data: ptr::null_mut(),
+                external: None,
+            },
+            token,
+        ))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn validate_renku_scanout_params(width: u32, height: u32, stride: u32) -> Option<u64> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let min_stride = width.checked_mul(4)?;
+    if stride < min_stride || stride > 65536 || (stride & 3) != 0 {
+        return None;
+    }
+    u64::from(stride).checked_mul(u64::from(height))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn select_scanout_memory_type(
+    valid_types: u32,
+    props: &vk::PhysicalDeviceMemoryProperties,
+) -> Option<u32> {
+    if valid_types == 0 {
+        return None;
+    }
+    let count = (props.memory_type_count as usize).min(props.memory_types.len());
+    for i in 0..count {
+        if (valid_types & (1u32 << i)) != 0
+            && props.memory_types[i]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            return Some(i as u32);
+        }
+    }
+    let fallback = valid_types.trailing_zeros();
+    if (fallback as usize) < count {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod renku_scanout_tests {
+    use super::*;
+
+    #[test]
+    fn validates_renku_scanout_geometry_and_stride_bounds() {
+        assert_eq!(validate_renku_scanout_params(840, 580, 3584), Some(2_078_720));
+        assert_eq!(validate_renku_scanout_params(0, 580, 256), None);
+        assert_eq!(validate_renku_scanout_params(840, 0, 3584), None);
+        assert_eq!(validate_renku_scanout_params(8193, 100, 32772), None);
+        assert_eq!(validate_renku_scanout_params(100, 100, 396), None);
+        assert_eq!(validate_renku_scanout_params(100, 100, 402), None);
+        assert_eq!(validate_renku_scanout_params(100, 100, 65540), None);
+    }
+
+    #[test]
+    fn prefers_device_local_vram_for_scanout_buffer() {
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        props.memory_type_count = 2;
+        props.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        props.memory_types[1].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        assert_eq!(select_scanout_memory_type(0b11, &props), Some(1));
+        assert_eq!(select_scanout_memory_type(0b01, &props), Some(0));
+        assert_eq!(select_scanout_memory_type(0, &props), None);
+    }
 }
 
 #[hidden_trait::expose]

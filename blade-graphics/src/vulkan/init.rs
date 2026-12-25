@@ -58,6 +58,7 @@ struct AdapterCapabilities {
     shader_info: bool,
     full_screen_exclusive: bool,
     external_memory: bool,
+    external_memory_dma_buf: bool,
     timing: bool,
     bugs: SystemBugs,
 }
@@ -207,6 +208,8 @@ unsafe fn inspect_adapter(
         } else {
             &vk::KHR_EXTERNAL_MEMORY_FD_NAME
         });
+    let external_memory_dma_buf =
+        external_memory && supported_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME);
 
     let timing = if properties.limits.timestamp_compute_and_graphics == vk::FALSE {
         log::info!("No timing because of queue support");
@@ -288,6 +291,7 @@ unsafe fn inspect_adapter(
         shader_info,
         full_screen_exclusive,
         external_memory,
+        external_memory_dma_buf,
         timing,
         bugs,
     })
@@ -498,6 +502,9 @@ impl super::Context {
                 } else {
                     vk::KHR_EXTERNAL_MEMORY_FD_NAME
                 });
+                if capabilities.external_memory_dma_buf {
+                    device_extensions.push(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME);
+                }
             }
 
             let str_pointers = device_extensions
@@ -608,6 +615,23 @@ impl super::Context {
                 use khr::external_memory_win32::Device;
 
                 Some(Device::new(&instance.core, &device_core))
+            } else {
+                None
+            },
+            #[cfg(not(target_os = "windows"))]
+            external_memory_dma_buf: capabilities.external_memory_dma_buf,
+            #[cfg(not(target_os = "windows"))]
+            renku_export_scanout_token: if capabilities.external_memory {
+                let proc_name = b"vkExportScanoutTokenRENKU\0".as_ptr().cast::<ffi::c_char>();
+                instance
+                    .core
+                    .get_device_proc_addr(device_core.handle(), proc_name)
+                    .map(|f| {
+                        std::mem::transmute::<
+                            unsafe extern "system" fn(),
+                            super::PfnVkExportScanoutTokenRenku,
+                        >(f)
+                    })
             } else {
                 None
             },
